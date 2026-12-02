@@ -149,8 +149,16 @@ def log(line):
     print(time.strftime("%H:%M:%S ") + line, flush=True)
 
 
+CSV_MAX_BYTES = 4 * 1024 * 1024
+
+
 def log_sample(s, st, lp):
     os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    try:
+        if os.path.getsize(LOG_PATH) >= CSV_MAX_BYTES:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+    except OSError:
+        pass
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
     with open(LOG_PATH, "a") as fh:
         fh.write("%s,%.2f,%.2f,%.2f,%.2f,%d,%d\n" %

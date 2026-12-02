@@ -52,7 +52,7 @@ One Swift file, no packages. `MenuBarExtra` shows the live core temperature in t
 
 Below that: a **Launch at login** switch (`SMAppService`) and the action rows with right-aligned key equivalents — `⌘ G` guard tick, `⌘ T` throttle, `⌘ R` restore, `⌘ L` open log, `⌘ Q` quit. Shortcuts fire while the panel is open; there is no global hotkey layer. Local notifications fire when the guard engages or releases Low Power Mode, with a one-time permission prompt.
 
-The app is `LSUIElement` (no Dock icon) and reads `heat status --json` every 5 s through the CLI, so the policy stays in one tested place instead of being reimplemented in the UI. It is ad-hoc signed by `build.sh` (`codesign --sign -`); see Troubleshooting if you moved it across machines.
+The app is `LSUIElement` (no Dock icon) and reads `heat status --json` every 10 s through the CLI (and immediately when the panel opens), so the policy stays in one tested place instead of being reimplemented in the UI. It is ad-hoc signed by `build.sh` (`codesign --sign -`); see Troubleshooting if you moved it across machines.
 
 ### Guard
 
@@ -99,7 +99,7 @@ Thresholds come from the environment — set them under `EnvironmentVariables` i
 
 `lowpowermode` is `1`/`0` (or `-1` unknown); `lp_owned` says whether `heat` set it. Temperatures are `null` when no sensor is available (exit status 1).
 
-Every guard tick appends a row to `~/Library/Logs/heat/temperature.csv`:
+Every guard tick appends a row to `~/Library/Logs/heat/temperature.csv`. The log rotates at 4 MiB to `temperature.csv.1` (one previous file kept), so it never grows unbounded; the app reads only the tail it needs for the 30-minute chart.
 
 ```
 timestamp,cpu,max,cluster,hotspot,lp,owned
@@ -160,7 +160,7 @@ That split keeps the tested part (policy) in one script and the UI disposable: t
 make test        # python3 tests/run.py
 ```
 
-24 black-box policy tests run against a fake sensor binary, fake `pmset`, fake `sudo`, and fake `ps`: promote/cool/restore, hold reset, pre-existing Low Power Mode, user override, safety-sleep streak, agent-defers-sleep, sensor loss, no-sensor idle, CSV write, and status output. CI builds the sensor binary and the app on macOS as well (`.github/workflows/test.yml`).
+25 black-box policy tests run against a fake sensor binary, fake `pmset`, fake `sudo`, and fake `ps`: promote/cool/restore, hold reset, pre-existing Low Power Mode, user override, safety-sleep streak, agent-defers-sleep, sensor loss, no-sensor idle, CSV write, and status output. CI builds the sensor binary and the app on macOS as well (`.github/workflows/test.yml`).
 
 ## License
 

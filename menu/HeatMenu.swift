@@ -75,7 +75,7 @@ final class HeatModel: ObservableObject {
 
     private init() {
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.refresh()
         }
     }
@@ -132,10 +132,16 @@ final class HeatModel: ObservableObject {
     }
 
     private func loadHistory() {
-        guard let text = try? String(contentsOf: Paths.log, encoding: .utf8) else {
+        guard let fh = try? FileHandle(forReadingFrom: Paths.log) else {
             history = []
             return
         }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        let tail = min(size, 128 * 1024)
+        guard tail > 0 else { history = []; return }
+        try? fh.seek(toOffset: size - tail)
+        let text = String(decoding: (try? fh.readToEnd()) ?? Data(), as: UTF8.self)
         let cutoff = Date().addingTimeInterval(-1800)
         var samples: [Sample] = []
         for line in text.split(separator: "\n").suffix(300) {

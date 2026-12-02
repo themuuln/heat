@@ -165,10 +165,21 @@ def case_status(tmp):
     check("status_reports_lp", "low power mode" in out.stdout)
 
 
+def case_csv_rotation(tmp):
+    r = Run(tmp)
+    with open(r.log, "wb") as fh:
+        fh.write(b"x" * (4 * 1024 * 1024 + 1))
+    r.aw("guard", cpu=90)
+    rotated = os.path.exists(r.log + ".1")
+    fresh = os.path.getsize(r.log) < 1024
+    check("csv_rotates", rotated and fresh)
+
+
 def main():
     for case in [case_hot, case_cooling_hold, case_warm_reset, case_preexisting_lpm,
                  case_user_override, case_safety_sleep, case_sensor_lost,
-                 case_no_sensor_idle, case_agent_defer, case_status]:
+                 case_no_sensor_idle, case_agent_defer, case_status,
+                 case_csv_rotation]:
         with tempfile.TemporaryDirectory() as tmp:
             case(tmp)
     failed = [name for name, ok in results if not ok]
