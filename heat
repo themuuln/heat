@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""heat - macOS temperature reader and cooling policy.
+
+  heat status   read-only snapshot
+  heat watch    live samples (default every 2s)
+  heat guard    one policy tick (run by the LaunchAgent every 30s)
+
+Policy: >= HEAT_HOT_C (85) -> Low Power Mode on; <= HEAT_COOL_C (62) held for
+HEAT_COOL_HOLD (600s) -> restore; >= HEAT_SLEEP_C (92) for HEAT_SLEEP_TICKS (2)
+consecutive ticks -> restore and sleep. Values come from AppleSMC directly,
+no root needed; only the pmset writes are granted via sudoers.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HOT_C = float(os.environ.get("HEAT_HOT_C", 85))
+COOL_C = float(os.environ.get("HEAT_COOL_C", 62))
+SLEEP_C = float(os.environ.get("HEAT_SLEEP_C", 92))
+COOL_HOLD = int(os.environ.get("HEAT_COOL_HOLD", 600))
+SLEEP_TICKS = int(os.environ.get("HEAT_SLEEP_TICKS", 2))
+
+SUPPORT = os.path.expanduser("~/Library/Application Support/heat")
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _default_smc():
+    installed = os.path.join(SUPPORT, "heat-sensors")
+    if os.path.exists(installed):
+        return installed
+    return os.path.join(HERE, "heat-sensors")
+
+
+SMC = os.environ.get("HEAT_SMC") or _default_smc()
+PMSET = os.environ.get("HEAT_PMSET", "/usr/bin/pmset")
+SUDO = os.environ.get("HEAT_SUDO", "/usr/bin/sudo")
+PS = os.environ.get("HEAT_PS", "/bin/ps")
+DEFER_AGENTS = os.environ.get("HEAT_DEFER_AGENTS", "1") != "0"
+AGENT_COMMANDS = ("claude", "omp", "pi", "codex", "gemini", "aider", "opencode",
+                  "opencode-go", "cursor-agent")
+AGENT_PATHS = ("/omp/", "/.omp/", "/pi/", "/.pi/", "/claude/", "/.claude/",
+               "/opencode/", "/.codex/")
+STATE_PATH = os.environ.get("HEAT_STATE", os.path.join(SUPPORT, "state.json"))
+LOG_PATH = os.environ.get("HEAT_LOG", os.path.expanduser("~/Library/Logs/heat/temperature.csv"))
+
+
+def run(cmd):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, text=True)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, "", str(exc)
+
+
+def sample():
+    code, out, _ = run([SMC])
+    if code != 0:
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None
+    if data.get("cpu", -1) < 0:
+        return None
+    return data
+
+
+def thermal_state():
+    code, out, _ = run(["/usr/bin/osascript", "-l", "JavaScript", "-e",
+                        'ObjC.import("Foundation"); $.NSProcessInfo.processInfo.thermalState'])
+    if code != 0:
+        return None
+    m = re.search(r"(\d)", out)
+    return int(m.group(1)) if m else None
+
+
+def agents_running():
+    """Agent CLI processes, matched by argv[0] basename or install path.
+
+    `comm` is useless for these tools (Tern's omp reports its version there),
+    so argv[0] of every process is inspected instead.
+    """
+    if not DEFER_AGENTS:
+        return []
+    code, out, _ = run([PS, "-A", "-o", "args="])
+    if code != 0:
+        return []
+    found = set()
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        first = line.split()[0]
+        base = os.path.basename(first)
+        if base in AGENT_COMMANDS:
+            found.add(base)
+        elif any(mark in first for mark in AGENT_PATHS):
+            found.add(base or "agent")
+    return sorted(found)
+
+
+def lowpowermode():
+    code, out, _ = run([PMSET, "-g"])
+    if code != 0:
+        return None
+    m = re.search(r"lowpowermode\s+(\d)", out)
+    return int(m.group(1)) if m else None
+
+
+def set_lowpowermode(value):
+    code, _, err = run([SUDO, "-n", PMSET, "-a", "lowpowermode", str(value)])
+    return code == 0, err
+
+
+def sleep_now():
+    code, _, err = run([SUDO, "-n", PMSET, "sleepnow"])
+    return code == 0, err
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = {}
+    return {
+        "lp_before": data.get("lp_before"),
+        "lp_owned": bool(data.get("lp_owned")),
+        "cool_since": data.get("cool_since"),
+        "hot_streak": int(data.get("hot_streak", 0)),
+        "updated": data.get("updated"),
+    }
+
+
+def save_state(st):
+    st["updated"] = int(time.time())
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(st, fh)
+    os.replace(tmp, STATE_PATH)
+
+
+def log(line):
+    print(time.strftime("%H:%M:%S ") + line, flush=True)
+
+
+def log_sample(s, st, lp):
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    with open(LOG_PATH, "a") as fh:
+        fh.write("%s,%.2f,%.2f,%.2f,%.2f,%d,%d\n" %
+                 (stamp, s["cpu"], s["max"], s.get("cluster", -1), s.get("hotspot", -1),
+                  lp if lp is not None else -1, 1 if st["lp_owned"] else 0))
+
+
+def restore(st, why):
+    ok, err = set_lowpowermode(0)
+    if ok:
+        log("%s: low power mode restored" % why)
+        st["lp_owned"] = False
+        st["cool_since"] = None
+    else:
+        log("%s: restore failed (keep retrying): %s" % (why, err))
+    save_state(st)
+
+
+def promote(st, why):
+    ok, err = set_lowpowermode(1)
+    if ok:
+        log("%s: low power mode on" % why)
+        st["lp_owned"] = True
+    else:
+        log("%s: low power mode write failed: %s" % (why, err))
+        st["lp_owned"] = False
+    save_state(st)
+
+
+def now_ts():
+    v = os.environ.get("HEAT_NOW")
+    return float(v) if v else time.time()
+
+
+def guard():
+    now = now_ts()
+    st = load_state()
+    s = sample()
+    lp = lowpowermode()
+
+    if s is None:
+        if st["lp_owned"]:
+            restore(st, "sensor unavailable")
+        else:
+            log("sensor unavailable; nothing to do")
+        return 0
+
+    if st["lp_owned"]:
+        if lp == 0:
+            log("low power mode turned off externally; dropping ownership")
+            st["lp_owned"] = False
+            st["cool_since"] = None
+            save_state(st)
+            lp = 0
+        elif lp is None:
+            log("cannot read low power mode; assume on")
+
+    if s["cpu"] >= SLEEP_C:
+        st["hot_streak"] += 1
+        if st["hot_streak"] >= SLEEP_TICKS:
+            agents = agents_running()
+            agent = agents[0] if agents else None
+            if agent:
+                log("safety: cpu %.1f °C but %s is running; sleep deferred, cooling forced"
+                    % (s["cpu"], agent))
+                if not st["lp_owned"] and lp == 0:
+                    st["lp_before"] = lp
+                    promote(st, "cpu %.1f °C >= %.0f °C" % (s["cpu"], HOT_C))
+                st["hot_streak"] = 0
+                save_state(st)
+                log_sample(s, st, lowpowermode())
+                return 0
+            log("safety: cpu %.1f °C >= %.0f °C; sleeping" % (s["cpu"], SLEEP_C))
+            if st["lp_owned"]:
+                restore(st, "safety")
+            ok, err = sleep_now()
+            if not ok:
+                log("sleepnow failed: %s" % err)
+            st["hot_streak"] = 0
+            save_state(st)
+            log_sample(s, st, lowpowermode())
+            return 0
+    else:
+        st["hot_streak"] = 0
+
+    if s["cpu"] >= HOT_C and not st["lp_owned"]:
+        if lp == 1:
+            log("cpu %.1f °C hot; low power mode already on (left as is)" % s["cpu"])
+        else:
+            st["lp_before"] = lp
+            promote(st, "cpu %.1f °C >= %.0f °C" % (s["cpu"], HOT_C))
+            lp = 1
+        st["cool_since"] = None
+    elif st["lp_owned"] and s["cpu"] <= COOL_C:
+        if st["cool_since"] is None:
+            st["cool_since"] = now
+        elif now - st["cool_since"] >= COOL_HOLD:
+            restore(st, "cpu %.1f °C held <= %.0f °C for %d min" %
+                    (s["cpu"], COOL_C, COOL_HOLD // 60))
+            lp = 0
+    else:
+        st["cool_since"] = None
+
+    save_state(st)
+    log_sample(s, st, lowpowermode())
+    return 0
+
+
+def cmd_status(as_json=False):
+    s = sample()
+    if as_json:
+        lp = lowpowermode()
+        st = load_state()
+        print(json.dumps({
+            "cpu": s["cpu"] if s else None,
+            "max": s["max"] if s else None,
+            "cluster": s.get("cluster") if s else None,
+            "hotspot": s.get("hotspot") if s else None,
+            "core_n": s.get("core_n") if s else 0,
+            "valid_n": s.get("valid_n") if s else 0,
+            "agents": agents_running(),
+            "lowpowermode": lp,
+            "lp_owned": st["lp_owned"],
+            "policy": {"hot_c": HOT_C, "cool_c": COOL_C, "sleep_c": SLEEP_C,
+                       "cool_hold": COOL_HOLD, "sleep_ticks": SLEEP_TICKS},
+        }))
+        return 0 if s else 1
+    lp = lowpowermode()
+    st = load_state()
+    if s is None:
+        pressure = thermal_state()
+        print("cpu        : no sensor (%s)" % SMC)
+        print("pressure   : %s" % (["nominal", "fair", "serious", "critical"][pressure]
+                                  if pressure is not None else "n/a"))
+    else:
+        print("cpu        : %.1f °C (avg over %d core sensors)" % (s["cpu"], s["core_n"]))
+        print("hottest    : %.1f °C" % s["max"])
+        print("cluster    : %s" % ("%.1f °C" % s["cluster"] if s.get("cluster", -1) >= 0 else "n/a"))
+        print("hotspot    : %.1f °C (max over %d SMC sensors)" % (s.get("hotspot", -1), s["valid_n"]))
+    agents = agents_running()
+    print("agents     : %s" % (", ".join(agents) if agents else "none"))
+    print("power      : low power mode %s (heat owns it: %s)" %
+          ("on" if lp == 1 else "off" if lp == 0 else "unknown", "yes" if st["lp_owned"] else "no"))
+    print("policy     : throttle at %.0f °C, release after %d min <= %.0f °C, sleep at %.0f °C x%d" %
+          (HOT_C, COOL_HOLD // 60, COOL_C, SLEEP_C, SLEEP_TICKS))
+    print("state      : %s" % STATE_PATH)
+    print("log        : %s" % LOG_PATH)
+    return 0 if s is not None else 1
+
+
+def cmd_watch(interval):
+    while True:
+        s = sample()
+        if s is None:
+            print("%s  no sensor" % time.strftime("%H:%M:%S"), flush=True)
+        else:
+            print("%s  cpu %6.1f  max %6.1f  cluster %6.1f  hotspot %6.1f  lp %s" %
+                  (time.strftime("%H:%M:%S"), s["cpu"], s["max"], s.get("cluster", -1),
+                   s.get("hotspot", -1), lowpowermode()), flush=True)
+        time.sleep(interval)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="heat", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("status", help="read-only snapshot")
+    st.add_argument("--json", action="store_true")
+    w = sub.add_parser("watch", help="live samples")
+    w.add_argument("--interval", type=float, default=2)
+    sub.add_parser("guard", help="single policy tick")
+    args = parser.parse_args()
+    if args.cmd == "status":
+        return cmd_status(args.json)
+    if args.cmd == "watch":
+        try:
+            return cmd_watch(args.interval) or 0
+        except KeyboardInterrupt:
+            return 0
+    return guard()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
