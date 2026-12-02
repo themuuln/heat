@@ -1,0 +1,5 @@
+.DS_Store
+menu/HeatMenu.app/
+heat-sensors
+__pycache__/
+*.pyc

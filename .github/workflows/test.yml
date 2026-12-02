@@ -1,0 +1,27 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # macOS 26 is needed for the app's deployment target (swiftc -target macos26.0).
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sensor binary
+        run: >
+          xcrun clang -O2 -Wno-missing-field-initializers
+          -o /tmp/heat-sensors smc.c
+          -framework IOKit -framework CoreFoundation
+
+      - name: Policy tests
+        run: python3 tests/run.py
+
+      - name: Build menu bar app
+        run: cd menu && ./build.sh
