@@ -22,7 +22,7 @@ jobs:
       - name: Verify universal binary
         run: |
           lipo -info menu/HeatMenu.app/Contents/MacOS/HeatMenu
-          lipo -verify_arch arm64 x86_64 menu/HeatMenu.app/Contents/MacOS/HeatMenu
+          lipo menu/HeatMenu.app/Contents/MacOS/HeatMenu -verify_arch arm64 x86_64
 
       - name: Package app
         working-directory: menu
