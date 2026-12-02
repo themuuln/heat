@@ -2,7 +2,7 @@
 """heat - macOS temperature reader and cooling policy.
 
   heat status   read-only snapshot
-  heat watch    live samples (default every 2s)
+  heat watch    live samples (every 2s; --json streams NDJSON every 10s)
   heat guard    one policy tick (run by the LaunchAgent every 30s)
 
 Policy: >= HEAT_HOT_C (85) -> Low Power Mode on; <= HEAT_COOL_C (62) held for
@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -46,6 +47,8 @@ AGENT_PATHS = ("/omp/", "/.omp/", "/pi/", "/.pi/", "/claude/", "/.claude/",
                "/opencode/", "/.codex/")
 STATE_PATH = os.environ.get("HEAT_STATE", os.path.join(SUPPORT, "state.json"))
 LOG_PATH = os.environ.get("HEAT_LOG", os.path.expanduser("~/Library/Logs/heat/temperature.csv"))
+WATCH_JSON_INTERVAL = 10
+STREAM_CACHE_TTL = 60
 
 
 def run(cmd):
@@ -219,6 +222,8 @@ def guard():
     if s["cpu"] >= SLEEP_C:
         st["hot_streak"] += 1
         if st["hot_streak"] >= SLEEP_TICKS:
+            # The process scan is the most expensive part of a tick, so it runs
+            # only where the answer changes what happens: the sleep decision.
             agents = agents_running()
             agent = agents[0] if agents else None
             if agent:
@@ -267,24 +272,27 @@ def guard():
     return 0
 
 
+def status_obj(s, lp, st, agents):
+    """The status --json payload; watch adds `ts` on top of it."""
+    return {
+        "cpu": s["cpu"] if s else None,
+        "max": s["max"] if s else None,
+        "cluster": s.get("cluster") if s else None,
+        "hotspot": s.get("hotspot") if s else None,
+        "core_n": s.get("core_n") if s else 0,
+        "valid_n": s.get("valid_n") if s else 0,
+        "agents": agents,
+        "lowpowermode": lp,
+        "lp_owned": st["lp_owned"],
+        "policy": {"hot_c": HOT_C, "cool_c": COOL_C, "sleep_c": SLEEP_C,
+                   "cool_hold": COOL_HOLD, "sleep_ticks": SLEEP_TICKS},
+    }
+
+
 def cmd_status(as_json=False):
     s = sample()
     if as_json:
-        lp = lowpowermode()
-        st = load_state()
-        print(json.dumps({
-            "cpu": s["cpu"] if s else None,
-            "max": s["max"] if s else None,
-            "cluster": s.get("cluster") if s else None,
-            "hotspot": s.get("hotspot") if s else None,
-            "core_n": s.get("core_n") if s else 0,
-            "valid_n": s.get("valid_n") if s else 0,
-            "agents": agents_running(),
-            "lowpowermode": lp,
-            "lp_owned": st["lp_owned"],
-            "policy": {"hot_c": HOT_C, "cool_c": COOL_C, "sleep_c": SLEEP_C,
-                       "cool_hold": COOL_HOLD, "sleep_ticks": SLEEP_TICKS},
-        }))
+        print(json.dumps(status_obj(s, lowpowermode(), load_state(), agents_running())))
         return 0 if s else 1
     lp = lowpowermode()
     st = load_state()
@@ -309,16 +317,64 @@ def cmd_status(as_json=False):
     return 0 if s is not None else 1
 
 
-def cmd_watch(interval):
+def _detach_stdout():
+    """Point stdout at /dev/null so a reader that went away cannot raise again."""
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except OSError:
+        pass
+
+
+def _on_term(signum, frame):
+    raise SystemExit(0)
+
+
+def watch_json(interval, once):
+    """Newline-delimited status objects, one per interval, flushed per line.
+
+    Sensors are re-read every tick; `ps` and `pmset -g` are the slow parts and
+    change slowly, so they refresh at most once per STREAM_CACHE_TTL.
+    """
+    agents = None
+    lp = None
+    refreshed = 0.0
     while True:
+        now = time.time()
         s = sample()
-        if s is None:
-            print("%s  no sensor" % time.strftime("%H:%M:%S"), flush=True)
-        else:
-            print("%s  cpu %6.1f  max %6.1f  cluster %6.1f  hotspot %6.1f  lp %s" %
-                  (time.strftime("%H:%M:%S"), s["cpu"], s["max"], s.get("cluster", -1),
-                   s.get("hotspot", -1), lowpowermode()), flush=True)
+        if agents is None or now - refreshed >= STREAM_CACHE_TTL:
+            agents = agents_running()
+            lp = lowpowermode()
+            refreshed = now
+        out = status_obj(s, lp, load_state(), agents)
+        out["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        print(json.dumps(out), flush=True)
+        if once:
+            return 0 if s else 1
         time.sleep(interval)
+
+
+def cmd_watch(interval, as_json=False, once=False):
+    try:
+        signal.signal(signal.SIGTERM, _on_term)
+    except (ValueError, OSError):
+        pass
+    try:
+        if as_json:
+            return watch_json(interval, once)
+        while True:
+            s = sample()
+            if s is None:
+                print("%s  no sensor" % time.strftime("%H:%M:%S"), flush=True)
+            else:
+                print("%s  cpu %6.1f  max %6.1f  cluster %6.1f  hotspot %6.1f  lp %s" %
+                      (time.strftime("%H:%M:%S"), s["cpu"], s["max"], s.get("cluster", -1),
+                       s.get("hotspot", -1), lowpowermode()), flush=True)
+            if once:
+                return 0 if s else 1
+            time.sleep(interval)
+    except BrokenPipeError:
+        _detach_stdout()
+        return 0
 
 
 def main():
@@ -328,18 +384,27 @@ def main():
     st = sub.add_parser("status", help="read-only snapshot")
     st.add_argument("--json", action="store_true")
     w = sub.add_parser("watch", help="live samples")
-    w.add_argument("--interval", type=float, default=2)
+    w.add_argument("--interval", type=float, default=None)
+    w.add_argument("--json", action="store_true", help="newline-delimited JSON samples")
+    w.add_argument("--once", action="store_true", help="print one sample and exit")
     sub.add_parser("guard", help="single policy tick")
     args = parser.parse_args()
     if args.cmd == "status":
         return cmd_status(args.json)
     if args.cmd == "watch":
+        interval = args.interval
+        if interval is None or interval <= 0:
+            interval = WATCH_JSON_INTERVAL if args.json else 2
         try:
-            return cmd_watch(args.interval) or 0
+            return cmd_watch(interval, args.json, args.once) or 0
         except KeyboardInterrupt:
             return 0
     return guard()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        _detach_stdout()
+        sys.exit(0)

@@ -70,26 +70,102 @@ final class HeatModel: ObservableObject {
         return formatter
     }()
 
-    private var timer: Timer?
+    private var stream: Process?
+    private var readHandle: FileHandle?
+    private var buffer = Data()
+    private var restartWork: DispatchWorkItem?
     private var lastState: (lowpower: Int, owned: Bool)?
+    private let ioQueue = DispatchQueue(label: "com.themuuln.heat.watch")
 
     private init() {
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-            self?.refresh()
+    }
+
+    /// Restarts the long-lived `heat watch --json` stream (called on panel open and after actions).
+    func refresh() {
+        loadHistory()
+        stopStream()
+        startStream()
+    }
+
+    func stop() {
+        stopStream()
+    }
+
+    private func stopStream() {
+        restartWork?.cancel()
+        restartWork = nil
+        readHandle?.readabilityHandler = nil
+        readHandle = nil
+        guard let old = stream else { return }
+        stream = nil
+        old.terminationHandler = nil
+        old.terminate()
+    }
+
+    private func startStream() {
+        guard stream == nil else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Paths.cli.path)
+        process.arguments = ["watch", "--json", "--interval", "10"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        ioQueue.sync { buffer.removeAll() }
+
+        let handle = pipe.fileHandleForReading
+        readHandle = handle
+        handle.readabilityHandler = { [weak self] source in
+            let data = source.availableData
+            guard !data.isEmpty, let self else { return }
+            self.ioQueue.async { self.ingest(data) }
+        }
+
+        process.terminationHandler = { [weak self] finished in
+            DispatchQueue.main.async {
+                guard let self, self.stream === finished else { return }
+                self.readHandle?.readabilityHandler = nil
+                self.readHandle = nil
+                self.stream = nil
+                self.scheduleRestart()
+            }
+        }
+
+        stream = process
+        do {
+            try process.run()
+        } catch {
+            stream = nil
+            readHandle?.readabilityHandler = nil
+            readHandle = nil
+            self.error = "heat CLI not installed at \(Paths.cli.path)"
+            scheduleRestart()
         }
     }
 
-    func refresh() {
-        loadHistory()
-        let (out, code) = Shell.run([Paths.cli.path, "status", "--json"])
-        guard code == 0, let data = out.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(Snapshot.self, from: data) else {
-            error = "heat CLI not installed at \(Paths.cli.path)"
-            return
+    private func scheduleRestart() {
+        restartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.startStream() }
+        restartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+
+    /// Parses newline-delimited JSON; unknown keys such as `ts` are ignored by Decodable.
+    private func ingest(_ data: Data) {
+        buffer.append(data)
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            let line = Data(buffer[buffer.startIndex..<newline])
+            buffer.removeSubrange(buffer.startIndex...newline)
+            guard !line.isEmpty,
+                  let decoded = try? JSONDecoder().decode(Snapshot.self, from: line) else { continue }
+            DispatchQueue.main.async { [weak self] in self?.apply(decoded) }
         }
+    }
+
+    private func apply(_ decoded: Snapshot) {
         error = nil
         snap = decoded
+        loadHistory()
         notifyStateChange(decoded)
     }
 
@@ -312,6 +388,7 @@ struct DashboardView: View {
                     ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
                     : AnyShapeStyle(.regularMaterial),
                     in: .rect(cornerRadius: 16))
+        .onAppear { model.refresh() }
     }
 
     private var header: some View {
@@ -455,6 +532,10 @@ struct DashboardView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         HeatModel.shared.requestNotifications()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        HeatModel.shared.stop()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {

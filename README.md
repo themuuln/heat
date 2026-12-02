@@ -17,6 +17,14 @@ open ~/Applications/HeatMenu.app
 
 `make install` and `make install-menu` do the same through the Makefile.
 
+No Xcode handy? Every tagged release also ships a prebuilt universal `HeatMenu.zip` (arm64 + x86_64) with a `.sha256` alongside it on the [releases page](https://github.com/themuuln/heat/releases). It is unsigned — see [Troubleshooting](#troubleshooting) for the one-time `xattr` step. The CLI and guard still come from `./install.sh`; the zip only replaces the `--menu` step:
+
+```sh
+ditto -x -k HeatMenu.zip ~/Applications
+xattr -dr com.apple.quarantine ~/Applications/HeatMenu.app
+open ~/Applications/HeatMenu.app
+```
+
 `install.sh` raises a single macOS admin dialog, for the one privileged step (installing three exact `pmset` grants). Everything else lives in your home directory. Re-running it is safe.
 
 ## Requirements
@@ -33,7 +41,8 @@ No root daemon, no network access, no kernel extensions.
 ```sh
 heat status          # read-only snapshot
 heat status --json   # the scripted contract (see Data)
-heat watch           # live samples, 2 s default (--interval)
+heat watch           # live samples, 10 s default (--interval)
+heat watch --json    # newline-delimited JSON stream (--interval, --once)
 heat guard           # one policy tick; what the background agent runs every 30 s
 ```
 
@@ -52,7 +61,9 @@ One Swift file, no packages. `MenuBarExtra` shows the live core temperature in t
 
 Below that: a **Launch at login** switch (`SMAppService`) and the action rows with right-aligned key equivalents — `⌘ G` guard tick, `⌘ T` throttle, `⌘ R` restore, `⌘ L` open log, `⌘ Q` quit. Shortcuts fire while the panel is open; there is no global hotkey layer. Local notifications fire when the guard engages or releases Low Power Mode, with a one-time permission prompt.
 
-The app is `LSUIElement` (no Dock icon) and reads `heat status --json` every 10 s through the CLI (and immediately when the panel opens), so the policy stays in one tested place instead of being reimplemented in the UI. It is ad-hoc signed by `build.sh` (`codesign --sign -`); see Troubleshooting if you moved it across machines.
+The app is `LSUIElement` (no Dock icon) and streams from the CLI: it holds one long-lived `heat watch --json --interval 10` process instead of polling `status`, so each sample renders the moment it is printed, with no extra process spawns and no duplicated policy. Sensors are sampled every interval while agent detection and Low Power Mode state are refreshed in the background, which keeps a line around 0.07 s rather than re-running the whole `status` path. Opening the panel restarts the stream so the first frame is never stale.
+
+`menu/build.sh` compiles arm64 and x86_64 slices with `swiftc -target` and `lipo`s them into one universal binary, so the same app runs on Apple silicon and Intel Macs. It is ad-hoc signed by `build.sh` (`codesign --sign -`), not Developer ID signed or notarized; see Troubleshooting if you moved it across machines.
 
 ### Guard
 
@@ -87,7 +98,7 @@ Thresholds come from the environment — set them under `EnvironmentVariables` i
 
 ## Data
 
-`heat status --json` is the stable contract (the UI only reads it):
+`heat status --json` is the stable contract (the app consumes the same object from the stream, plus `ts`):
 
 ```json
 {"cpu": 72.25, "max": 88.48, "cluster": 64.53, "hotspot": 88.48,
@@ -98,6 +109,13 @@ Thresholds come from the environment — set them under `EnvironmentVariables` i
 ```
 
 `lowpowermode` is `1`/`0` (or `-1` unknown); `lp_owned` says whether `heat` set it. Temperatures are `null` when no sensor is available (exit status 1).
+
+`heat watch --json` emits that same object once per line, flushed immediately, with one extra `"ts"` field holding a local ISO timestamp (`YYYY-MM-DDTHH:MM:SS`). Line-delimited JSON means `heat watch --json | jq .` or `while read -r line` works without a framing layer. `--interval` sets the sample period (default 10 s) and `--once` prints exactly one line and exits — `0` normally, `1` when no sensor is readable — which is the easiest way to poll from a script without spawning `status`. A closed pipe (the reader died) ends the stream quietly, and `SIGTERM` exits `0`.
+
+```sh
+heat watch --json --interval 2          # stream
+heat watch --json --once | jq .cpu      # one sample
+```
 
 Every guard tick appends a row to `~/Library/Logs/heat/temperature.csv`. The log rotates at 4 MiB to `temperature.csv.1` (one previous file kept), so it never grows unbounded; the app reads only the tail it needs for the 30-minute chart.
 
@@ -135,7 +153,12 @@ Removes the LaunchAgent, `~/bin/heat`, the support directory, and the sudoers en
 
 - **`heat status` says "no sensor"** — run the helper directly to see what AppleSMC returns: `~/Library/Application\ Support/heat/heat-sensors` (JSON; `--keys` dumps every readable key). On Apple silicon it needs no privileges; a sandboxed terminal or a locked-down MDM profile can still block the IOKit connection.
 - **"sudo: a password is required" / throttle never engages** — `/etc/sudoers.d/heat` is missing or has the wrong user. Re-run `./install.sh`; it regenerates and `visudo`-validates the file.
-- **App won't open after a local build** — Gatekeeper on another Mac. Clear the quarantine attribute: `xattr -dr com.apple.quarantine ~/Applications/HeatMenu.app`, or rebuild locally with `cd menu && ./build.sh`.
+- **App won't open after downloading or moving it** — the release zip is unsigned: there is no Developer ID certificate and no notarization, so Gatekeeper quarantines the download. Clear the attribute and open it:
+  ```sh
+  xattr -dr com.apple.quarantine ~/Applications/HeatMenu.app
+  open ~/Applications/HeatMenu.app
+  ```
+  The same applies after copying a locally built `HeatMenu.app` to another Mac. Verify a download first with `shasum -a 256 -c HeatMenu.zip.sha256`. Rebuilding locally (`cd menu && ./build.sh`) avoids quarantine entirely.
 - **Readings look degraded or throttled constantly** — check `heat status` for a low `valid_n`; some VMs and fanless enclosures expose only a handful of sensors. The guard only acts on `cpu`/`cluster`, never on `hotspot`.
 
 ## Safety notes
@@ -149,7 +172,7 @@ Removes the LaunchAgent, `~/bin/heat`, the support directory, and the sudoers en
 
 - `smc.c` → `heat-sensors`: opens AppleSMC unprivileged, enumerates keys, prints JSON.
 - `heat`: a single Python 3 CLI with three subcommands; holds the policy, CSV logging, agent detection, and state.
-- `menu/HeatMenu.swift`: one SwiftUI file built by `menu/build.sh` into `menu/HeatMenu.app`; consumes `heat status --json`, never duplicates policy.
+- `menu/HeatMenu.swift`: one SwiftUI file built by `menu/build.sh` into a universal `menu/HeatMenu.app`; consumes the `heat watch --json` stream, never duplicates policy.
 - `install.sh` / `uninstall.sh`: home-directory install plus one admin dialog for the sudoers grant.
 
 That split keeps the tested part (policy) in one script and the UI disposable: the CLI and guard work with or without the app.
@@ -160,7 +183,7 @@ That split keeps the tested part (policy) in one script and the UI disposable: t
 make test        # python3 tests/run.py
 ```
 
-25 black-box policy tests run against a fake sensor binary, fake `pmset`, fake `sudo`, and fake `ps`: promote/cool/restore, hold reset, pre-existing Low Power Mode, user override, safety-sleep streak, agent-defers-sleep, sensor loss, no-sensor idle, CSV write, and status output. CI builds the sensor binary and the app on macOS as well (`.github/workflows/test.yml`).
+25 black-box policy tests run against a fake sensor binary, fake `pmset`, fake `sudo`, and fake `ps`: promote/cool/restore, hold reset, pre-existing Low Power Mode, user override, safety-sleep streak, agent-defers-sleep, sensor loss, no-sensor idle, CSV write, and status output. CI builds the sensor binary and the app on macOS as well (`.github/workflows/test.yml`), and pushes of a `v*` tag build the universal app, zip it, hash it, and attach `HeatMenu.zip` + `HeatMenu.zip.sha256` to the GitHub release (`.github/workflows/release.yml`).
 
 ## License
 

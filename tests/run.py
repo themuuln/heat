@@ -2,9 +2,12 @@
 """Unit tests for heat's cooling policy, against fake sensors and fake pmset."""
 import json
 import os
+import re
+import select
 import subprocess
 import sys
 import tempfile
+import time
 
 TESTS = os.path.dirname(os.path.realpath(__file__))
 HEAT = os.path.join(os.path.dirname(TESTS), "heat")
@@ -16,6 +19,7 @@ class Run:
         self.lp_file = os.path.join(tmp, "lp")
         self.state = os.path.join(tmp, "state.json")
         self.log = os.path.join(tmp, "log.csv")
+        self.ps_calls = os.path.join(tmp, "ps_calls")
         with open(self.lp_file, "w") as fh:
             fh.write("0")
 
@@ -28,6 +32,7 @@ class Run:
                     HEAT_PMSET=os.path.join(TESTS, "fake_pmset.sh"),
                     HEAT_SUDO=os.path.join(TESTS, "fake_sudo.sh"),
                     HEAT_PS=os.path.join(TESTS, "fake_ps.sh"),
+                    HEAT_FAKE_PS_COUNT=self.ps_calls,
                     HEAT_FAKE_STATE=self.lp_file,
                     HEAT_FAKE_JSON=payload,
                     HEAT_STATE=self.state,
@@ -37,6 +42,13 @@ class Run:
     def aw(self, *args, cpu=70):
         return subprocess.run([HEAT] + list(args), capture_output=True, text=True,
                               env=self.env(cpu), timeout=20)
+
+    def ps_count(self):
+        try:
+            with open(self.ps_calls) as fh:
+                return len(fh.read().splitlines())
+        except OSError:
+            return 0
 
     def read(self):
         d = {}
@@ -165,6 +177,91 @@ def case_status(tmp):
     check("status_reports_lp", "low power mode" in out.stdout)
 
 
+def case_status_json(tmp):
+    r = Run(tmp)
+    out = r.aw("status", "--json", cpu=64)
+    d = json.loads(out.stdout)
+    check("status_json_cpu", d["cpu"] == 64 and d["max"] == 74)
+    check("status_json_agents", isinstance(d["agents"], list))
+    check("status_json_no_ts", "ts" not in d)
+    check("status_json_exit0", out.returncode == 0)
+
+
+def case_watch_json_once(tmp):
+    r = Run(tmp)
+    out = r.aw("watch", "--json", "--once", cpu=71)
+    lines = [line for line in out.stdout.splitlines() if line.strip()]
+    check("watch_once_single_line", len(lines) == 1)
+    d = json.loads(lines[0]) if lines else {}
+    check("watch_once_schema",
+          {"cpu", "max", "cluster", "hotspot", "core_n", "valid_n", "agents",
+           "lowpowermode", "lp_owned", "policy", "ts"} <= set(d))
+    check("watch_once_cpu", d.get("cpu") == 71)
+    check("watch_once_policy", d.get("policy", {}).get("hot_c") == 85)
+    check("watch_once_ts",
+          re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$", d.get("ts", "")) is not None)
+    check("watch_once_exit0", out.returncode == 0)
+    check("watch_once_ps_once", r.ps_count() == 1)
+
+
+def case_watch_json_no_sensor(tmp):
+    r = Run(tmp)
+    out = r.aw("watch", "--json", "--once", cpu=None)
+    lines = [line for line in out.stdout.splitlines() if line.strip()]
+    check("watch_once_no_sensor_line", len(lines) == 1)
+    d = json.loads(lines[0]) if lines else {}
+    check("watch_once_null_cpu", d.get("cpu") is None and d.get("max") is None)
+    check("watch_once_no_sensor_exit1", out.returncode == 1)
+
+
+def case_watch_stream(tmp):
+    r = Run(tmp)
+    proc = subprocess.Popen([HEAT, "watch", "--json", "--interval", "0.2"],
+                            stdout=subprocess.PIPE, text=True, env=r.env(71))
+    lines = []
+    try:
+        deadline = time.time() + 15
+        while len(lines) < 2:
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            ready, _, _ = select.select([proc.stdout], [], [], left)
+            if not ready:
+                break
+            line = proc.stdout.readline()
+            if not line:
+                break
+            lines.append(line)
+    finally:
+        proc.terminate()
+        try:
+            code = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            code = proc.wait()
+    parsed = [json.loads(line) for line in lines]
+    check("watch_stream_two_lines", len(parsed) == 2)
+    check("watch_stream_samples_fresh", [d["cpu"] for d in parsed] == [71, 71])
+    check("watch_stream_has_ts", all("ts" in d for d in parsed))
+    check("watch_stream_sigterm_clean", code == 0)
+    check("watch_stream_caches_ps", r.ps_count() == 1)
+
+
+def case_guard_scan_gated(tmp):
+    r = Run(tmp)
+    r.aw("guard", cpu=90)
+    check("guard_hot_no_ps", r.ps_count() == 0)
+    r.aw("guard", cpu=60)
+    check("guard_cool_no_ps", r.ps_count() == 0)
+    r.t += 1
+    r.aw("guard", cpu=93)
+    check("guard_sleep_streak_no_ps", r.ps_count() == 0 and not r.read()["slept"])
+    out = r.aw("guard", cpu=93)
+    check("guard_sleep_decides_ps", r.ps_count() == 1)
+    check("guard_sleep_logged", "sleeping" in out.stdout)
+    check("guard_sleep_happened", r.read()["slept"])
+
+
 def case_csv_rotation(tmp):
     r = Run(tmp)
     with open(r.log, "wb") as fh:
@@ -179,7 +276,8 @@ def main():
     for case in [case_hot, case_cooling_hold, case_warm_reset, case_preexisting_lpm,
                  case_user_override, case_safety_sleep, case_sensor_lost,
                  case_no_sensor_idle, case_agent_defer, case_status,
-                 case_csv_rotation]:
+                 case_status_json, case_watch_json_once, case_watch_json_no_sensor,
+                 case_watch_stream, case_guard_scan_gated, case_csv_rotation]:
         with tempfile.TemporaryDirectory() as tmp:
             case(tmp)
     failed = [name for name, ok in results if not ok]
